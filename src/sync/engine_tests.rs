@@ -562,7 +562,7 @@ fn newly_detected_remote_build_structure_filters_a_cached_local_tree() {
         calls: 0,
         on_checkpoint: None,
     };
-    let report = pass::run(&f.pair(), &mut hooks, Some(cached)).unwrap();
+    let report = pass::run(&f.pair(), &mut hooks, Some(cached), None).unwrap();
     assert_eq!(report.actions, 0);
     // The cached walk predates the remote build folder, so it is walked again.
     assert!(report.stats.walked);
@@ -577,7 +577,7 @@ fn newly_detected_remote_build_structure_filters_a_cached_local_tree() {
             .any(|rel| rel.starts_with("project/target"))
     );
     // Same remote structure: the cached tree is reused as is.
-    let report = pass::run(&f.pair(), &mut hooks, Some(cached)).unwrap();
+    let report = pass::run(&f.pair(), &mut hooks, Some(cached), None).unwrap();
     assert_eq!(report.actions, 0);
     assert!(!report.stats.walked);
     let cached = report.local_tree.unwrap();
@@ -585,7 +585,7 @@ fn newly_detected_remote_build_structure_filters_a_cached_local_tree() {
     // again. The cached tree skipped it, so using it would look like the
     // local copy was deleted and remove the remote one.
     fs::remove_dir_all(f.remote_file("project/target/release")).unwrap();
-    let report = pass::run(&f.pair(), &mut hooks, Some(cached)).unwrap();
+    let report = pass::run(&f.pair(), &mut hooks, Some(cached), None).unwrap();
     assert!(report.stats.walked);
     assert_eq!(f.read_local("project/target/readme.txt"), "original");
     assert_eq!(f.read_remote("project/target/readme.txt"), "original");
@@ -720,7 +720,7 @@ fn failed_listing_preserves_history() {
         calls: 0,
         on_checkpoint: None,
     };
-    assert!(pass::run(&pair, &mut hooks, None).is_err());
+    assert!(pass::run(&pair, &mut hooks, None, None).is_err());
     assert_eq!(rows(&f).len(), 1);
     assert_eq!(f.read_remote("file.txt"), "original");
 }
@@ -1072,11 +1072,7 @@ fn dismissed_limitation_warnings_do_not_reappear() {
     let mut f = Fixture::new();
     f.seed("file.txt");
     // A symbolic link is a limitation: it is shown as a warning, not an error.
-    std::os::unix::fs::symlink(
-        f.local.join("file.txt"),
-        f.local.join("link"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(f.local.join("file.txt"), f.local.join("link")).unwrap();
     f.pass();
     assert_eq!(f.errors().len(), 1);
     let error = &f.errors()[0].error;
@@ -2432,7 +2428,7 @@ fn a_pass_reports_its_plan_transfers_and_recent_changes() {
     rclone::delete_group_stats(group);
     rclone::sync::set_stats_group(Some(group.into()));
     let mut hooks = Recorder::default();
-    let report = pass::run(&f.pair(), &mut hooks, None);
+    let report = pass::run(&f.pair(), &mut hooks, None, None);
     rclone::sync::set_stats_group(None);
     let report = report.unwrap();
     assert_eq!(report.space, None);
@@ -2473,7 +2469,7 @@ fn a_pass_reports_its_plan_transfers_and_recent_changes() {
     // A propagated deletion is a removal in the plan and a recent change.
     fs::remove_file(f.local.join("up.txt")).unwrap();
     let mut hooks = Recorder::default();
-    pass::run(&f.pair(), &mut hooks, None).unwrap();
+    pass::run(&f.pair(), &mut hooks, None, None).unwrap();
     assert_eq!(hooks.plans[0].removals, 1);
     assert_eq!(hooks.plans[0].files(), 0);
     assert_eq!(
@@ -3067,4 +3063,194 @@ fn renaming_a_remote_that_has_no_configuration_is_an_error() {
             .iter()
             .any(|n| n == &f.remote.name)
     );
+}
+
+/// Runs the worker's check of one pair of the whole remote, with a scripted
+/// change log in place of a provider's.
+struct Checked {
+    f: Fixture,
+    schedule: Schedule,
+    script: super::super::changes::tests::Script,
+    watcher: watch::LocalWatcher,
+}
+
+impl Checked {
+    /// A pair whose last pass found nothing to do.
+    fn settled() -> Self {
+        let mut f = Fixture::new();
+        // The local remote reports no identities, so only a pair of the whole
+        // remote, which every change affects, can keep its listing.
+        store::exec(&f.db, "UPDATE sync_dirs SET remote_path = ''", vec![]).unwrap();
+        f.reload_dir();
+        let (remote, local, remote_path) = f.names();
+        f.model.ensure_dir(&remote, &local, &remote_path);
+        fs::write(f.local.join("file.txt"), "original").unwrap();
+        let script = super::super::changes::tests::Script::default();
+        let mut watcher = watch::LocalWatcher::new();
+        watcher.sync_pairs(&[(f.dir.id, f.local.clone())]);
+        let schedule = Schedule {
+            changes: Tracker::new(Box::new(script.clone())),
+            ..Schedule::default()
+        };
+        let mut checked = Self {
+            f,
+            schedule,
+            script,
+            watcher,
+        };
+        for _ in 0..3 {
+            checked.check();
+            thread::sleep(Duration::from_millis(300));
+        }
+        checked.check();
+        checked.f.assert_no_errors();
+        assert_eq!(checked.read_remote(), "original");
+        assert!(checked.listing_kept());
+        checked
+    }
+
+    /// Check the pair as when its remote check is due. Returns the number of
+    /// rclone calls it took.
+    fn check(&mut self) -> u64 {
+        let before = rclone::sync::RPC_CALLS.load(Ordering::Relaxed);
+        self.schedule.remote_checks.forget(self.f.dir.id);
+        self.schedule.changes.expire_poll();
+        let (_, rx) = crossbeam_channel::unbounded::<Command>();
+        let f = &mut self.f;
+        sync_pair(
+            &f.shared.clone(),
+            &f.db,
+            &mut f.model,
+            &rx,
+            &mut VecDeque::new(),
+            &f.remote,
+            &f.dir,
+            &f.caps,
+            &mut self.watcher,
+            &mut self.schedule,
+        );
+        rclone::sync::RPC_CALLS.load(Ordering::Relaxed) - before
+    }
+
+    fn listing_kept(&self) -> bool {
+        self.schedule
+            .changes
+            .listing(self.f.dir.id, &self.f.remote.name, "")
+            .is_some()
+    }
+
+    fn remote_file(&self) -> PathBuf {
+        self.f.remote_root.join("file.txt")
+    }
+
+    fn read_remote(&self) -> String {
+        fs::read_to_string(self.remote_file()).unwrap()
+    }
+
+    fn status(&self) -> (String, String) {
+        let (remote, local, path) = self.f.names();
+        let dir = self.f.model.dir(&remote, &local, &path).unwrap();
+        (dir.phase.clone(), dir.status.clone())
+    }
+}
+
+fn some_change() -> super::super::changes::Change {
+    super::super::changes::Change {
+        id: "changed".into(),
+        parents: Vec::new(),
+    }
+}
+
+#[test]
+fn a_pair_is_listed_again_only_after_a_reported_change() {
+    let mut c = Checked::settled();
+    assert_eq!(c.check(), 0);
+    fs::write(c.remote_file(), "remote edit").unwrap();
+    assert_eq!(c.check(), 0);
+    c.script.push(Ok(vec![some_change()]));
+    assert!(c.check() > 0);
+    assert_eq!(c.f.read_local("file.txt"), "remote edit");
+    // The pass changed something: what it listed is not trusted afterwards.
+    assert!(!c.listing_kept());
+}
+
+#[test]
+fn a_local_change_is_synchronized_without_listing_the_remote() {
+    let mut c = Checked::settled();
+    fs::write(c.f.local.join("file.txt"), "local edit").unwrap();
+    for _ in 0..40 {
+        thread::sleep(Duration::from_millis(100));
+        c.check();
+        if c.read_remote() == "local edit" {
+            break;
+        }
+    }
+    assert_eq!(c.read_remote(), "local edit");
+    assert!(!c.listing_kept());
+    c.f.assert_no_errors();
+}
+
+#[test]
+fn an_unreported_remote_edit_is_not_overwritten_through_a_kept_listing() {
+    let mut c = Checked::settled();
+    // The change log lags behind: the pair still trusts its old listing.
+    fs::write(c.remote_file(), "remote edit").unwrap();
+    fs::remove_file(c.f.local.join("file.txt")).unwrap();
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(100));
+        c.check();
+    }
+    assert_eq!(c.read_remote(), "remote edit");
+}
+
+#[test]
+fn a_refused_poll_leaves_the_provider_alone_until_the_person_asks() {
+    use super::super::changes::SourceError;
+    let mut c = Checked::settled();
+    c.script.push(Err(SourceError::RateLimited));
+    assert_eq!(c.check(), 0);
+    assert!(c.schedule.limits.waiting(&c.f.remote.name));
+    // A short wait is not shown, and nothing is lost meanwhile.
+    c.f.assert_no_errors();
+    assert_eq!(c.status().0, "done");
+    fs::write(c.remote_file(), "remote edit").unwrap();
+    c.script.push(Ok(vec![some_change()]));
+    assert_eq!(c.check(), 0);
+    let (remote, local, remote_path) = c.f.names();
+    apply_between_passes(
+        &c.f.shared,
+        &c.f.db,
+        &mut c.f.model,
+        &mut VecDeque::from([Command::SyncNow {
+            remote,
+            local,
+            remote_path,
+        }]),
+        &mut c.schedule,
+        &mut HashMap::new(),
+    );
+    assert!(c.check() > 0);
+    assert_eq!(c.f.read_local("file.txt"), "remote edit");
+    assert!(!c.schedule.limits.waiting(&c.f.remote.name));
+}
+
+#[test]
+fn a_long_wait_is_shown_as_waiting_and_cleared_by_the_next_check() {
+    let mut c = Checked::settled();
+    let name = c.f.remote.name.clone();
+    refused(
+        &c.f.shared,
+        &mut c.f.model,
+        &mut c.schedule,
+        &name,
+        &c.f.dir,
+        REFUSED_WORK_WAIT,
+    );
+    c.f.assert_no_errors();
+    let (phase, status) = c.status();
+    assert_eq!(phase, "loading");
+    assert!(status.contains("limiting requests"), "{status}");
+    c.schedule.limits.try_now(&name);
+    c.check();
+    assert_eq!(c.status().0, "done");
 }

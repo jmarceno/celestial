@@ -1,6 +1,7 @@
 //! Two-way synchronization worker. The Qt window communicates through [`Model`].
 
 use super::capabilities::{self, Capabilities};
+use super::changes::{Limits, Poll, Tracker};
 use super::model::{self, Model, SyncError};
 use super::observe::LocalTree;
 use super::pass::{self, Pair};
@@ -87,12 +88,18 @@ struct Schedule {
     space_approved: HashMap<i32, u64>,
     /// When a pair that synchronizes on an interval is next due, by pair.
     intervals: HashMap<i32, Instant>,
+    /// Remote listings a provider's change log vouches for.
+    changes: Tracker,
+    /// Remotes left alone because their provider refuses requests for now.
+    limits: Limits,
 }
 
 impl Schedule {
-    /// Check a pair on the next loop (after a dismissal or a new rule).
+    /// Check a pair on the next loop (after a dismissal or a new rule), with
+    /// a new listing of its remote folder.
     fn wake(&mut self, id: i32) {
         self.remote_checks.forget(id);
+        self.changes.forget(id);
         self.retries.insert(id, store::now());
     }
 
@@ -271,6 +278,10 @@ fn worker(shared: &Shared, rx: crossbeam_channel::Receiver<Command>) -> Result<(
             if sync_dirs.is_empty() {
                 continue;
             }
+            // One pair refused means every pair of the remote would be.
+            if schedule.limits.waiting(&remote.name) {
+                continue;
+            }
             if !capabilities.contains_key(&remote.name) {
                 // An unreachable remote is probed again on its check
                 // schedule, not on every loop.
@@ -295,6 +306,20 @@ fn worker(shared: &Shared, rx: crossbeam_channel::Receiver<Command>) -> Result<(
                     Ok(caps) => {
                         tracing::info!(remote = %remote.name, hash = ?caps.preferred_hash(), ?caps, "remote capabilities");
                         capabilities.insert(remote.name.clone(), caps);
+                    }
+                    Err(err) if rclone::is_rate_limited(&err) => {
+                        for dir in &sync_dirs {
+                            show_refusal(shared, &mut model, &remote.name, dir);
+                        }
+                        refused(
+                            shared,
+                            &mut model,
+                            &mut schedule,
+                            &remote.name,
+                            &sync_dirs[0],
+                            REFUSED_WORK_WAIT,
+                        );
+                        continue;
                     }
                     Err(err) => {
                         tracing::warn!(remote = %remote.name, "could not read capabilities: {err}");
@@ -376,6 +401,10 @@ fn sync_pair(
     schedule: &mut Schedule,
 ) {
     let id = sync_dir.id;
+    // Before anything is consumed: the pair is still due after the wait.
+    if schedule.limits.waiting(&remote.name) {
+        return;
+    }
     // A pair that synchronizes on an interval runs a pass on its own
     // schedule: local events, which a continuously written file raises every
     // few seconds, and the remote check do not start one.
@@ -406,17 +435,58 @@ fn sync_pair(
     } else if local_quiet && !schedule.remote_checks.due(id) {
         return;
     }
-    if !pair_roots_available(db, remote, sync_dir, model, shared) {
-        schedule.remote_checks.done(id);
-        schedule.local_trees.remove(&id);
-        // An unavailable folder is checked again soon, not a whole interval
-        // from now: the drive may still be mounting.
-        if coarse {
-            schedule.interval_after(id, interval_wait.min(REMOTE_CHECK_INTERVAL));
+    let names = (&sync_dir.local_path, &sync_dir.remote_path);
+    // Ask what changed before listing, so a change made meanwhile is in the
+    // next answer.
+    let listing = match schedule.changes.poll(&remote.name) {
+        Poll::Current => schedule.changes.listing(id, &remote.name, names.1),
+        Poll::RateLimited => {
+            refused(
+                shared,
+                model,
+                schedule,
+                &remote.name,
+                sync_dir,
+                REFUSED_POLL_WAIT,
+            );
+            return;
         }
+        Poll::Unknown => None,
+    };
+    // A listing is kept only by a pass that found nothing to do, so with no
+    // change on either side there is still nothing to do.
+    if listing.is_some() && local_quiet && !retry_due && !coarse {
+        schedule.remote_checks.done(id);
+        schedule.limits.accepted(&remote.name);
+        model.set_pair_error(&remote.name, names.0, names.1, None);
+        model.mark_finished(&remote.name, names.0, names.1);
         return;
     }
-    let names = (&sync_dir.local_path, &sync_dir.remote_path);
+    let root = match pair_roots(db, remote, sync_dir, model, shared, listing.is_some()) {
+        Ok(root) => root,
+        Err(unavailable) => {
+            schedule.changes.forget(id);
+            schedule.local_trees.remove(&id);
+            if unavailable == Unavailable::Refused {
+                refused(
+                    shared,
+                    model,
+                    schedule,
+                    &remote.name,
+                    sync_dir,
+                    REFUSED_WORK_WAIT,
+                );
+                return;
+            }
+            schedule.remote_checks.done(id);
+            // An unavailable folder is checked again soon, not a whole
+            // interval from now: the drive may still be mounting.
+            if coarse {
+                schedule.interval_after(id, interval_wait.min(REMOTE_CHECK_INTERVAL));
+            }
+            return;
+        }
+    };
     shared.set_tray(model, tr::tr!("Syncing '{}'...", remote.name), "syncing");
     model.set_phase(&remote.name, names.0, names.1, "syncing");
     model.set_status(
@@ -455,7 +525,10 @@ fn sync_pair(
     let group = super::progress::group_name(id);
     rclone::delete_group_stats(&group);
     rclone::sync::set_stats_group(Some(group.clone()));
-    let result = pass::run(&pair, &mut hooks, cached);
+    let listed = listing.is_none();
+    let refusals = rclone::sync::RATE_LIMITED.load(Ordering::Relaxed);
+    let result = pass::run(&pair, &mut hooks, cached, listing);
+    let was_refused = rclone::sync::RATE_LIMITED.load(Ordering::Relaxed) != refusals;
     rclone::sync::set_stats_group(None);
     shared.progress.end(id);
     rclone::delete_group_stats(&group);
@@ -488,7 +561,43 @@ fn sync_pair(
             .collect();
         watcher.watch_folders(id, root, folders);
     }
+    // Anything the pass did on the remote made the listing it used outdated.
+    match &result {
+        Ok(report) if report.settled() && report.stats.rpc_calls == u64::from(listed) => {
+            if listed {
+                schedule.changes.keep(
+                    id,
+                    &remote.name,
+                    names.1,
+                    root.as_deref(),
+                    report.listing.clone(),
+                    |path| {
+                        let item = rclone::sync::stat(&remote.name, path).ok()??;
+                        item.id
+                    },
+                );
+            }
+        }
+        _ => schedule.changes.forget(id),
+    }
+    if !was_refused {
+        schedule.limits.accepted(&remote.name);
+    }
     match result {
+        Err(message) if rclone::is_rate_limited(&message) => {
+            // Not checked yet: due again as soon as the wait is over.
+            schedule.remote_checks.forget(id);
+            schedule.interval_forget(id);
+            refused(
+                shared,
+                model,
+                schedule,
+                &remote.name,
+                sync_dir,
+                REFUSED_WORK_WAIT,
+            );
+            return;
+        }
         Err(message) => {
             tracing::warn!(pair = %sync_dir.local_path, "pass stopped: {message}");
             pair_error(
@@ -546,6 +655,63 @@ fn sync_pair(
         }
         shared.publish(model);
     }
+    // Some items were refused and wait for their retry: leave the provider
+    // alone meanwhile.
+    if was_refused {
+        schedule.limits.refused(&remote.name, REFUSED_WORK_WAIT);
+    }
+}
+
+/// The first wait after a refused question about changes. It is a single
+/// request, so asking again soon costs little.
+const REFUSED_POLL_WAIT: Duration = Duration::from_secs(5);
+
+/// The first wait after refused work, which rclone already retried.
+const REFUSED_WORK_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a provider may keep refusing before it is shown as a problem.
+const REFUSED_GRACE: Duration = Duration::from_secs(3600);
+
+/// The provider refuses requests for now: leave the remote alone for a while.
+/// A short wait is not worth showing, and only a long series is an error.
+fn refused(
+    shared: &Shared,
+    model: &mut Model,
+    schedule: &mut Schedule,
+    remote: &str,
+    sync_dir: &SyncDirsModel,
+    first: Duration,
+) {
+    let (wait, refusing_for) = schedule.limits.refused(remote, first);
+    tracing::info!(remote, pair = %sync_dir.local_path, ?wait, "the provider is limiting requests; waiting");
+    if refusing_for >= REFUSED_GRACE {
+        pair_error(
+            model,
+            shared,
+            remote,
+            sync_dir,
+            Some(SyncError::General(
+                sync_dir.local_path.clone(),
+                tr::tr!(
+                    "The provider has been refusing requests for over an hour because there are too many of them. Celestial keeps trying."
+                ),
+            )),
+        );
+    } else if wait >= REFUSED_WORK_WAIT {
+        show_refusal(shared, model, remote, sync_dir);
+    }
+}
+
+fn show_refusal(shared: &Shared, model: &mut Model, remote: &str, sync_dir: &SyncDirsModel) {
+    let (local, path) = (&sync_dir.local_path, &sync_dir.remote_path);
+    model.set_phase(remote, local, path, "loading");
+    model.set_status(
+        remote,
+        local,
+        path,
+        tr::tr!("The provider is limiting requests. Trying again in a few minutes..."),
+    );
+    shared.publish(model);
 }
 
 /// Show the pair's preserved versions so they can be restored.
@@ -1172,7 +1338,11 @@ fn apply_between_passes(
                 local,
                 remote_path,
             } => add_dir(shared, db, model, &remote, &local, &remote_path),
-            Command::SubmitLogin(req) => submit_login(shared, db, model, req),
+            Command::SubmitLogin(req) => {
+                schedule.changes.forget_remote(&req.name);
+                schedule.limits.accepted(&req.name);
+                submit_login(shared, db, model, req);
+            }
             Command::DismissError {
                 remote,
                 local,
@@ -1394,6 +1564,7 @@ fn apply_between_passes(
             } => match find_pair(db, &remote, &local, &remote_path) {
                 Some((_, dir)) => {
                     schedule.sync_now(dir.id);
+                    schedule.limits.try_now(&remote);
                     // Other pairs may run first: show the request was taken.
                     model.set_status(&remote, &local, &remote_path, tr::tr!("Waiting to sync..."));
                 }
@@ -1403,7 +1574,11 @@ fn apply_between_passes(
                     tr::tr!("The synced folder no longer exists."),
                 ),
             },
-            Command::StatsDir { remote, local, remote_path } => {
+            Command::StatsDir {
+                remote,
+                local,
+                remote_path,
+            } => {
                 super::measure::request(shared, remote, local, remote_path);
             }
         }
@@ -1470,13 +1645,8 @@ fn dismiss_error(
         // partial) can never be synchronized. Dismissing it remembers the
         // item, so the next pass does not report it again.
         SyncError::Item {
-            rel,
-            state,
-            reason,
-            ..
-        }
-            if *state == store::BLOCKED && super::observe::is_limitation(reason) =>
-        {
+            rel, state, reason, ..
+        } if *state == store::BLOCKED && super::observe::is_limitation(reason) => {
             store::dismiss_item(db, sync_dir.id, rel)
         }
         SyncError::Item { rel, .. } => store::clear_item_state(db, sync_dir.id, rel),
@@ -1802,7 +1972,9 @@ fn local_root_ready(db: &DatabaseConnection, sync_dir: &SyncDirsModel) -> Result
 
 /// Whether to keep waiting quietly for an unavailable local folder.
 pub(super) fn waiting_for_local_root(id: i32, grace: Duration) -> bool {
-    let mut waits = LOCAL_ROOT_WAITS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut waits = LOCAL_ROOT_WAITS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let since = *waits
         .get_or_insert_with(HashMap::new)
         .entry(id)
@@ -1811,22 +1983,36 @@ pub(super) fn waiting_for_local_root(id: i32, grace: Duration) -> bool {
 }
 
 pub(super) fn local_root_returned(id: i32) {
-    let mut waits = LOCAL_ROOT_WAITS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut waits = LOCAL_ROOT_WAITS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     if let Some(waits) = waits.as_mut() {
         waits.remove(&id);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pair_roots_available(
+/// Why a pair's folders cannot be used now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unavailable {
+    /// Already shown to the person.
+    Shown,
+    /// The provider refuses requests for now.
+    Refused,
+}
+
+/// Check that both folders of a pair are there. Returns the identity of the
+/// remote folder, when the provider has one. `remote_known` skips asking for
+/// the remote folder: its last listing is known to be current.
+pub(super) fn pair_roots(
     db: &DatabaseConnection,
     remote: &RemotesModel,
     sync_dir: &SyncDirsModel,
     model: &mut Model,
     shared: &Shared,
-) -> bool {
+    remote_known: bool,
+) -> Result<Option<String>, Unavailable> {
     if !matches!(sync_dir.exists(db), Ok(true)) {
-        return false;
+        return Err(Unavailable::Shown);
     }
     if let Err(err) = local_root_ready(db, sync_dir) {
         if waiting_for_local_root(sync_dir.id, LOCAL_ROOT_GRACE) {
@@ -1837,7 +2023,7 @@ pub(super) fn pair_roots_available(
                 tr::tr!("Waiting for the local folder to become available..."),
             );
             shared.publish(model);
-            return false;
+            return Err(Unavailable::Shown);
         }
         pair_error(
             model,
@@ -1849,11 +2035,15 @@ pub(super) fn pair_roots_available(
                 format!("Local sync folder is unavailable: {err}"),
             )),
         );
-        return false;
+        return Err(Unavailable::Shown);
     }
     local_root_returned(sync_dir.id);
+    if remote_known {
+        return Ok(None);
+    }
     match rclone::sync::stat(&remote.name, &sync_dir.remote_path) {
-        Ok(Some(item)) if item.is_dir => true,
+        Ok(Some(item)) if item.is_dir => Ok(item.id),
+        Err(err) if rclone::is_rate_limited(&err.error) => Err(Unavailable::Refused),
         result => {
             let message = match result {
                 Err(err) => err.error,
@@ -1866,13 +2056,14 @@ pub(super) fn pair_roots_available(
                 sync_dir,
                 Some(SyncError::General(sync_dir.remote_path.clone(), message)),
             );
-            false
+            Err(Unavailable::Shown)
         }
     }
 }
 
-/// How often a pair with no local changes lists its remote folder. Local
-/// changes are still picked up on the next pass.
+/// How often a pair with no local changes asks what changed on its remote, or
+/// lists its remote folder where the provider cannot tell. Local changes are
+/// still picked up on the next pass.
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The longest a pair may wait between passes, whatever it asks for, so its

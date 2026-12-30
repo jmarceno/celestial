@@ -19,13 +19,13 @@ use super::recovery::{self, Internal, Store as Recovery};
 use super::store::{self, Baseline, BaselineWrite};
 use super::writers::{Wait, Writers};
 use crate::entities::{RemotesModel, SyncDirsModel};
-use crate::rclone::{self, ListOptions, RcloneListFilter};
+use crate::rclone::{self, ListOptions, RcloneListFilter, RcloneRemoteItem};
 use sea_orm::DatabaseConnection;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const LOCAL_EMPTIED: &str = "Every synced item is missing from the local folder while the remote still has them. Automatic deletion is paused; check that the local folder or its drive is mounted. To delete everything intentionally, remove the items on both sides.";
 pub const REMOTE_EMPTIED: &str = "Every synced item is missing from the remote folder while the local folder still has them. Automatic deletion is paused; check the remote. To delete everything intentionally, remove the items on both sides.";
@@ -99,6 +99,8 @@ pub struct Report {
     pub aborted: bool,
     /// The local observation, reusable while the watcher sees no change.
     pub local_tree: Option<LocalTree>,
+    /// The remote listing the pass used.
+    pub listing: Arc<Vec<RcloneRemoteItem>>,
     pub stats: Stats,
     /// The pass stopped before transferring anything: the remote is too
     /// small for what it would upload.
@@ -415,6 +417,7 @@ pub fn run(
     pair: &Pair,
     hooks: &mut dyn Hooks,
     cached: Option<LocalTree>,
+    known_listing: Option<Arc<Vec<RcloneRemoteItem>>>,
 ) -> Result<Report, String> {
     let started = std::time::Instant::now();
     let rpc_before = rclone::sync::RPC_CALLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -432,14 +435,21 @@ pub fn run(
             && (rel == recovery::REMOTE_RECOVERY_ROOT
                 || rel.starts_with(&format!("{}/", recovery::REMOTE_RECOVERY_ROOT)))
     };
-    let listing = rclone::sync::list_with(
-        &pair.remote.name,
-        &pair.dir.remote_path,
-        true,
-        RcloneListFilter::All,
-        &pair.list_options(),
-    )
-    .map_err(|err| err.error)?;
+    // A listing the provider reported no change to is as good as a new one.
+    // Either way, each item is read again right before it is touched.
+    let listing = match known_listing {
+        Some(listing) => listing,
+        None => Arc::new(
+            rclone::sync::list_with(
+                &pair.remote.name,
+                &pair.dir.remote_path,
+                true,
+                RcloneListFilter::All,
+                &pair.list_options(),
+            )
+            .map_err(|err| err.error)?,
+        ),
+    };
     patterns.note_remote_targets(&pair.dir.remote_path, &listing);
     let ignored = |rel: &str| patterns.matches_in(rel, &cx.root);
     // A cached walk skipped the remote build folders known at that time.
@@ -856,6 +866,7 @@ pub fn run(
     };
     tracing::debug!(pair = %pair.dir.local_path, stats = ?report.stats, actions = report.actions, "pass finished");
     report.local_tree = Some(local);
+    report.listing = listing;
     Ok(report)
 }
 

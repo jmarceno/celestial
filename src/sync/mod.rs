@@ -1,6 +1,7 @@
 //! Background sync. The Qt thread only sends commands and reads snapshots.
 
 mod capabilities;
+mod changes;
 mod engine;
 mod exclusions;
 mod failpoint;

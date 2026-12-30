@@ -148,6 +148,8 @@ An item that cannot be synchronized right now is retried automatically after one
 ### Provider behavior
 
 - Google Drive, Dropbox, pCloud, Proton Drive, Nextcloud and ownCloud report hashes, so remote edits are detected from contents.
+- Google Drive is asked once a minute what changed in the account, and a folder is listed again only when something in it did (and at least every six hours). Other providers, shared drives included, have their folders listed once a minute.
+- When a provider refuses requests because there are too many, every folder of that account waits: a few seconds or a minute at first, doubling up to about 15 minutes. **Sync now** tries at once. It becomes an error only after an hour of refusals.
 - Generic WebDAV reports no hash and cannot set modification times. A remote edit that keeps the same size cannot be detected without downloading it. When both sides need comparing (a first synchronization, or both sides changed) and the sizes match, the remote version is downloaded and compared, so equal contents converge and different contents keep both. Uploads to providers without a hash are made from a snapshot, so the bytes sent are the bytes recorded.
 - Providers without server-side moves preserve remote versions by copying and deleting, which uses transfer and quota.
 - Deletions on Google Drive also go to the Drive trash; Celestial does not rely on provider trash.

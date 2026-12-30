@@ -38,6 +38,20 @@ impl RcloneError {
     }
 }
 
+/// Whether an error says the provider refuses requests for now because there
+/// were too many of them. A full storage quota is something else.
+pub fn is_rate_limited(error: &str) -> bool {
+    [
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "RATE_LIMIT_EXCEEDED",
+        "too_many_requests",
+        "429 Too Many Requests",
+    ]
+    .iter()
+    .any(|reason| error.contains(reason))
+}
+
 impl std::fmt::Display for RcloneError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.error)
@@ -222,6 +236,9 @@ pub mod sync {
     /// RPCs made by this process, for measurement.
     pub static RPC_CALLS: AtomicU64 = AtomicU64::new(0);
 
+    /// Calls that failed because the provider was refusing requests.
+    pub static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+
     thread_local! {
         /// The rclone stats group transfers on this thread are counted in.
         static STATS_GROUP: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -251,7 +268,13 @@ pub mod sync {
     /// Run an Rclone command and return the raw reply.
     fn run(method: &str, input: Value) -> Result<String, RcloneError> {
         RPC_CALLS.fetch_add(1, Ordering::Relaxed);
-        librclone::rpc(method, input.to_string()).map_err(|text| RcloneError::from_reply(&text))
+        librclone::rpc(method, input.to_string()).map_err(|text| {
+            let err = RcloneError::from_reply(&text);
+            if super::is_rate_limited(&err.error) {
+                RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+            }
+            err
+        })
     }
 
     fn decode<T: DeserializeOwned>(method: &str, reply: &str) -> Result<T, RcloneError> {
@@ -570,6 +593,16 @@ mod tests {
             }
         );
         assert!(GroupStats::from_reply("nope").is_err());
+    }
+
+    #[test]
+    fn refused_requests_are_told_from_a_full_drive() {
+        assert!(is_rate_limited(
+            "googleapi: Error 403: Quota exceeded for quota metric 'Queries', rateLimitExceeded"
+        ));
+        assert!(!is_rate_limited(
+            "googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded"
+        ));
     }
 
     #[test]

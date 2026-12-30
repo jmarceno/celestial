@@ -222,20 +222,23 @@ impl Fixture {
     }
 
     pub fn pass_with(&mut self, action: impl FnMut(usize)) {
-        if !super::engine::pair_roots_available(
+        if super::engine::pair_roots(
             &self.db,
             &self.remote,
             &self.dir,
             &mut self.model,
             &self.shared,
-        ) {
+            false,
+        )
+        .is_err()
+        {
             return;
         }
         let mut hooks = TestHooks {
             calls: 0,
             on_checkpoint: Some(Box::new(action)),
         };
-        let result = pass::run(&self.pair(), &mut hooks, None);
+        let result = pass::run(&self.pair(), &mut hooks, None, None);
         let (remote, local, remote_path) = self.names();
         match result {
             Ok(report) => {

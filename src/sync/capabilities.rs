@@ -1,7 +1,8 @@
 //! What each remote can do, from `operations/fsinfo` on the embedded rclone.
 //!
 //! The embedded rclone exposes no conditional writes and no change
-//! notification, so neither is recorded here.
+//! notification, so neither is recorded here. Google Drive's change log is
+//! read directly in [`super::changes`].
 
 use super::store;
 use crate::rclone::{self, FsInfo, MOD_TIME_NOT_SUPPORTED};

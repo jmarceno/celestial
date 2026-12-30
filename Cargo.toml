@@ -44,6 +44,8 @@ tracing = { version = "=0.1.41" }
 tracing-subscriber = { version = "=0.3.19", features = ["env-filter"] }
 tr = "=0.1.7"
 unicode-normalization = "=0.1.23"
+# Reads Google Drive's change log, which the embedded rclone does not expose.
+ureq = { version = "=2.12.1", default-features = false, features = ["tls", "proxy-from-env"] }
 url = "=2.5.2"
 zbus = { version = "=4.4.0", features = ["blocking"] }
 
